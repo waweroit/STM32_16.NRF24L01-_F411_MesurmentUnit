@@ -4,9 +4,11 @@
 ../Core/Src/Communication.c:126:23:Communication_Process	24	static
 ../Core/Src/Communication.c:152:6:Communication_TryReceive	16	static
 ../Core/Src/Communication.c:163:6:Communication_IsInitialized	16	static
-../Core/Src/Communication.c:168:27:Communication_GetLastLinkStatus	16	static
-../Core/Src/Communication.c:178:25:Communication_GetLastSecureStatus	16	static
-../Core/Src/Communication.c:188:13:Communication_StatusToString	16	static
-../Core/Src/Communication.c:205:36:FindRoute	24	static
-../Core/Src/Communication.c:228:30:ProcessRx	344	static
-../Core/Src/Communication.c:290:30:ProcessTx	352	static
+../Core/Src/Communication.c:168:6:Communication_IsTxQueueEmpty	16	static
+../Core/Src/Communication.c:173:6:Communication_ResetTxQueue	16	static
+../Core/Src/Communication.c:178:27:Communication_GetLastLinkStatus	16	static
+../Core/Src/Communication.c:188:25:Communication_GetLastSecureStatus	16	static
+../Core/Src/Communication.c:198:13:Communication_StatusToString	16	static
+../Core/Src/Communication.c:215:36:FindRoute	24	static
+../Core/Src/Communication.c:238:30:ProcessRx	344	static
+../Core/Src/Communication.c:300:30:ProcessTx	352	static

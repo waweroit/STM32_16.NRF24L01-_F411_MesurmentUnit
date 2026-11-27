@@ -37,6 +37,9 @@
 #include "CommunicationDevices.h"
 #include "BMP280.h"
 #include "BH1750.h"
+#include "rtc.h"
+#include "usb_device.h"
+#include "usbd_core.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -56,6 +59,7 @@
 
 #define DEVICE_POWER_STABILIZATION_MS   500u
 #define SENSOR_CYCLE_DELAY_MS            60000u
+#define SENSOR_CYCLE_SLEEP_SECONDS          60u
 #define SENSOR_INIT_RETRY_COUNT              5u
 #define SENSOR_INIT_RETRY_DELAY_MS          100u
 #define I2C_RESTART_DELAY_MS                 10u
@@ -84,6 +88,11 @@ static const CommunicationDevice_t * const currentDevice = &communicationDevices
 static SecureCommunication_t secureCommunication;
 static NrfLink_t nrfLink;
 static Communication_t communication;
+
+static int32_t lowPowerKernelLockState = 0;
+static uint32_t lowPowerSysTickCtrl = 0u;
+static bool lowPowerActive = false;
+extern USBD_HandleTypeDef hUsbDeviceFS;
 /* USER CODE END Variables */
 /* Definitions for defaultTask */
 osThreadId_t defaultTaskHandle;
@@ -117,13 +126,15 @@ static bool QueueMeasurements(float lux, float temperature, float pressure, floa
 static void RestartI2CPeripheral(void);
 static void ExternalDevicesPowerOn(void);
 static void ExternalDevicesPowerOff(void);
+static bool LowPower_Start(uint32_t sleepSeconds);
+static void LowPower_Stop(void);
+extern void SystemClock_Config(void);
 /* USER CODE END FunctionPrototypes */
 
 void StartDefaultTask(void *argument);
 void StartCommunicationTask(void *argument);
 void StartReadSensorsTask(void *argument);
 
-extern void MX_USB_DEVICE_Init(void);
 void MX_FREERTOS_Init(void); /* (MISRA C 2004 rule 8.1) */
 
 /**
@@ -197,6 +208,7 @@ void StartDefaultTask(void *argument)
 
   osDelay(10000u);
   DebugPrintf("Device 0x%02X started\r\n", currentDevice->deviceId);
+  HAL_GPIO_WritePin(BLUE_LED_GPIO_Port, BLUE_LED_Pin, GPIO_PIN_SET);
 
   uint32_t lastLedToggle = HAL_GetTick();
 
@@ -209,7 +221,7 @@ void StartDefaultTask(void *argument)
     if (ToggleLed != 0u && (uint32_t)(now - lastLedToggle) >= 15000u)
     {
       lastLedToggle = now;
-      HAL_GPIO_TogglePin(BLUE_LED_GPIO_Port, BLUE_LED_Pin);
+      // HAL_GPIO_TogglePin(BLUE_LED_GPIO_Port, BLUE_LED_Pin);
       Debug("Mesurment device alive\r\n");
     }
 
@@ -282,6 +294,15 @@ void StartCommunicationTask(void *argument)
       DebugPrintf("NRF init failed: %s\r\n", NRF24_StatusToString(nrfStatus));
       osThreadFlagsSet(ReadSensorsTaskHandle, SENSOR_FLAG_RADIO_ERROR);
       continue;
+    }
+
+    uint8_t rfSetup;
+    NRF24_Status_t readStatus = NRF24_ReadRegister(&nrfLink.radio, 0x06u, &rfSetup);
+    if (readStatus != NRF24_OK) {
+        DebugPrintf("WARN NRF RF_SETUP read failed: %s\r\n", NRF24_StatusToString(readStatus));
+    } else if ((rfSetup & 0x2Eu) != 0x24u) {
+        DebugPrintf("WARN NRF settings not accepted: RF_SETUP=0x%02X, expected 250 kbps / -6 dBm\r\n",
+                    (unsigned)rfSetup);
     }
 
     Debug("NRF initialized for measurement cycle\r\n");
@@ -448,7 +469,18 @@ void StartReadSensorsTask(void *argument)
     }
 
     ExternalDevicesPowerOff();
-    osDelay(SENSOR_CYCLE_DELAY_MS);
+
+    DebugPrintf("Entering STOP mode for %lu s\r\n", (unsigned long)SENSOR_CYCLE_SLEEP_SECONDS);
+    if (LowPower_Start(SENSOR_CYCLE_SLEEP_SECONDS))
+    {
+      LowPower_Stop();
+      Debug("RTC wakeup from STOP mode\r\n");
+    }
+    else
+    {
+      Debug("STOP mode start failed; using RTOS delay\r\n");
+      osDelay(SENSOR_CYCLE_DELAY_MS);
+    }
   }
   /* USER CODE END StartReadSensorsTask */
 }
@@ -645,6 +677,108 @@ static void ExternalDevicesPowerOff(void)
 
     HAL_GPIO_WritePin(DEV_SHUTDOWN_SW_GPIO_Port, DEV_SHUTDOWN_SW_Pin, GPIO_PIN_RESET);
     Debug("External devices power OFF\r\n");
+}
+
+static bool LowPower_Start(uint32_t sleepSeconds)
+{
+    if (sleepSeconds == 0u || sleepSeconds > 65536u || lowPowerActive)
+    {
+        return false;
+    }
+
+    lowPowerKernelLockState = osKernelLock();
+    if (lowPowerKernelLockState < 0)
+    {
+        return false;
+    }
+
+    lowPowerActive = true;
+
+    /* Fully disconnect and deinitialize USB before clocks are stopped. */
+    if (USBD_DeInit(&hUsbDeviceFS) != USBD_OK)
+    {
+        MX_USB_DEVICE_Init();
+        lowPowerActive = false;
+        (void)osKernelRestoreLock(lowPowerKernelLockState);
+        return false;
+    }
+
+    /* Stop both application time bases before entering STOP. */
+    HAL_SuspendTick();
+    lowPowerSysTickCtrl = SysTick->CTRL;
+    SysTick->CTRL &= ~(SysTick_CTRL_ENABLE_Msk | SysTick_CTRL_TICKINT_Msk);
+    SCB->ICSR = SCB_ICSR_PENDSTCLR_Msk;
+
+    HAL_NVIC_SetPriority(RTC_WKUP_IRQn, 5u, 0u);
+    HAL_NVIC_ClearPendingIRQ(RTC_WKUP_IRQn);
+    HAL_NVIC_EnableIRQ(RTC_WKUP_IRQn);
+
+    if (HAL_RTCEx_DeactivateWakeUpTimer(&hrtc) != HAL_OK)
+    {
+        goto start_failed;
+    }
+
+    __HAL_RTC_WAKEUPTIMER_CLEAR_FLAG(&hrtc, RTC_FLAG_WUTF);
+    __HAL_RTC_WAKEUPTIMER_EXTI_CLEAR_FLAG();
+    __HAL_PWR_CLEAR_FLAG(PWR_FLAG_WU);
+
+    /* ck_spre is 1 Hz with LSE=32768 Hz and RTC prescalers 127/255.
+     * The WUT reload value is N-1, therefore 59 gives a 60 second wake period. */
+    if (HAL_RTCEx_SetWakeUpTimer_IT(&hrtc, sleepSeconds - 1u, RTC_WAKEUPCLOCK_CK_SPRE_16BITS) != HAL_OK)
+    {
+        goto start_failed;
+    }
+
+    HAL_PWR_EnterSTOPMode(PWR_LOWPOWERREGULATOR_ON, PWR_STOPENTRY_WFI);
+    return true;
+
+start_failed:
+    (void)HAL_RTCEx_DeactivateWakeUpTimer(&hrtc);
+    __HAL_RTC_WAKEUPTIMER_CLEAR_FLAG(&hrtc, RTC_FLAG_WUTF);
+    __HAL_RTC_WAKEUPTIMER_EXTI_CLEAR_FLAG();
+    HAL_NVIC_ClearPendingIRQ(RTC_WKUP_IRQn);
+
+    SCB->ICSR = SCB_ICSR_PENDSTCLR_Msk;
+    SysTick->VAL = 0u;
+    SysTick->CTRL = lowPowerSysTickCtrl;
+    HAL_ResumeTick();
+
+    /* USB was already deinitialized, so restore it before normal tasks resume. */
+    HAL_NVIC_ClearPendingIRQ(OTG_FS_IRQn);
+    MX_USB_DEVICE_Init();
+
+    lowPowerActive = false;
+    (void)osKernelRestoreLock(lowPowerKernelLockState);
+    return false;
+}
+
+static void LowPower_Stop(void)
+{
+    if (!lowPowerActive)
+    {
+        return;
+    }
+
+    /* RTC has already generated the wake IRQ. Stop it before the next cycle. */
+    (void)HAL_RTCEx_DeactivateWakeUpTimer(&hrtc);
+    __HAL_RTC_WAKEUPTIMER_CLEAR_FLAG(&hrtc, RTC_FLAG_WUTF);
+    __HAL_RTC_WAKEUPTIMER_EXTI_CLEAR_FLAG();
+    HAL_NVIC_ClearPendingIRQ(RTC_WKUP_IRQn);
+
+    /* STOP wakes on HSI. Restore the normal HSE -> PLL -> 96 MHz clock tree. */
+    SystemClock_Config();
+
+    SCB->ICSR = SCB_ICSR_PENDSTCLR_Msk;
+    SysTick->VAL = 0u;
+    SysTick->CTRL = lowPowerSysTickCtrl;
+    HAL_ResumeTick();
+
+    /* Recreate the USB Device stack after the 48 MHz USB clock is restored. */
+    HAL_NVIC_ClearPendingIRQ(OTG_FS_IRQn);
+    MX_USB_DEVICE_Init();
+
+    lowPowerActive = false;
+    (void)osKernelRestoreLock(lowPowerKernelLockState);
 }
 
 static void LogCommunicationError(CommunicationStatus_t status)
