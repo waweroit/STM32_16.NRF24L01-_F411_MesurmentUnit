@@ -1,3 +1,0 @@
-../Core/Src/SecureSessionStorage.c:13:6:SecureSessionStorage_NextBootCounter	40	static
-../Core/Src/SecureSessionStorage.c:70:13:ProgramCounter	32	static
-../Core/Src/SecureSessionStorage.c:93:13:EraseStorageSector	40	static

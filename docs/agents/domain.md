@@ -1,0 +1,9 @@
+# Domena MesurmentUnit
+
+MesurmentUnit to nazwa repozytorium i projektu CubeIDE. W dokumentacji sieci Root węzeł nazywa się MeasurementUnit. Firmware STM32F411CEU6 z FreeRTOS i CMSIS-RTOS2 zbiera pomiary i wysyła je z węzła `0x02` do Root (`0x01`). Cykl pomiaru, transmisji, uśpienia i wybudzenia stanowi jeden kontekst domenowy. [freertos.c](../../Core/Src/freertos.c)
+
+- BH1750 mierzy oświetlenie w luksach. BMP280/BME280 mierzy temperaturę i ciśnienie. BME280 dostarcza również wilgotność. Kod dla BMP280 przekazuje zero w polu wilgotności, więc taka wartość wymaga interpretacji z uwzględnieniem wykrytego typu czujnika. Ciśnienie jest wysyłane w hPa. [BH1750.c](../../Core/Src/BH1750.c) · [BMP280.c](../../Core/Src/BMP280.c)
+- Partia pomiarów obejmuje światło (`0x05`), temperaturę (`0x02`), ciśnienie (`0x03`) i wilgotność (`0x04`). Każdy pomiar jest osobną wiadomością Secure wysłaną jako tekst z dwoma miejscami po przecinku. Zadanie komunikacji raportuje wynik wysyłki partii zadaniu pomiarowemu. Odbiór i interpretację po stronie systemu potwierdza log USB Root. [SecureProtocol.h](../../Core/Inc/SecureProtocol.h) · [freertos.c](../../Core/Src/freertos.c)
+- Po prawidłowej partii kod przechodzi w tryb STOP z wybudzeniem RTC po nominalnych 60 s. Przy problemach z raportowaniem rozróżnij odczyt czujnika, przygotowanie i nadawanie wiadomości oraz jej odbiór przez Root. [freertos.c](../../Core/Src/freertos.c)
+
+Repozytorium nie ma osobnego README, glosariusza ani katalogu ADR. Bieżące zachowanie opisuje kod, a konfigurację pinów i peryferiów przechowuje plik `.ioc`. Przy rozbieżności podaj rzeczywisty typ czujnika, wersje obu firmware’ów oraz różnicę między raportem Root a pomiarem na płytce. Zmiany jednostek, typów i treści wiadomości weryfikuj po obu stronach. [Konfiguracja CubeMX](../../STM32_16.NRF24L01%20_F411.ioc)
